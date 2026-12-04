@@ -5,11 +5,19 @@ import (
 	"fmt"
 	"os"
 	"os/signal"
+	"runtime"
+	"sync"
 	"syscall"
 
 	"velocetorrent/internal/engine"
 	"velocetorrent/internal/ipc"
+	"velocetorrent/internal/tray"
 )
+
+func init() {
+	// Lock main goroutine to the primary OS thread so Win32/Cocoa system tray message loops run cleanly.
+	runtime.LockOSThread()
+}
 
 func main() {
 	var (
@@ -21,6 +29,7 @@ func main() {
 		blocklistPath = flag.String("blocklist", "", "Path to CIDR / PeerGuardian IP blocklist file")
 		onCompleteCmd = flag.String("on-complete-cmd", "", "Shell command to run when a torrent finishes")
 		onCompleteWH  = flag.String("on-complete-webhook", "", "Webhook URL to POST when a torrent finishes")
+		noTray        = flag.Bool("no-tray", false, "Disable OS system tray / menu bar icon (headless mode)")
 	)
 	flag.Parse()
 
@@ -45,12 +54,34 @@ func main() {
 	}
 	defer srv.Close()
 
-	fmt.Fprintf(os.Stdout, "VeloceTorrent Daemon online | IPC: http://%s | Socket: %s | PeerPort: %d | Dir: %s | Token: %s\n",
-		srv.TCPAddr(), srv.UnixSocketPath(), eng.ListenPort(), eng.DefaultOutputDir(), srv.AuthTokenPath())
+	shutdownCh := make(chan struct{})
+	var shutdownOnce sync.Once
+	triggerShutdown := func() {
+		shutdownOnce.Do(func() {
+			close(shutdownCh)
+		})
+	}
+	srv.SetShutdownCallback(triggerShutdown)
 
 	sigCh := make(chan os.Signal, 1)
 	signal.Notify(sigCh, os.Interrupt, syscall.SIGTERM)
-	<-sigCh
+	go func() {
+		<-sigCh
+		triggerShutdown()
+	}()
+
+	trayActive := tray.ShouldEnable(*noTray)
+	fmt.Fprintf(os.Stdout, "VeloceTorrent Daemon online | IPC: http://%s | Socket: %s | PeerPort: %d | Dir: %s | Token: %s | Tray: %v\n",
+		srv.TCPAddr(), srv.UnixSocketPath(), eng.ListenPort(), eng.DefaultOutputDir(), srv.AuthTokenPath(), trayActive)
+
+	if trayActive {
+		if err := tray.Run(eng, srv.TCPAddr(), shutdownCh, triggerShutdown); err != nil {
+			fmt.Fprintf(os.Stderr, "[WARN] System tray exited with error (continuing headless): %v\n", err)
+			<-shutdownCh
+		}
+	} else {
+		<-shutdownCh
+	}
 
 	fmt.Fprintln(os.Stdout, "\nShutting down VeloceTorrent Daemon (flushing state.db & NVMe buffers)...")
 }

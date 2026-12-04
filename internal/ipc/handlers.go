@@ -100,10 +100,17 @@ type Server struct {
 	authToken     string
 	authTokenPath string
 
-	httpServer  *http.Server
-	tcpLn       net.Listener
-	unixLn      net.Listener
-	wg          sync.WaitGroup
+	httpServer *http.Server
+	tcpLn      net.Listener
+	unixLn     net.Listener
+	wg         sync.WaitGroup
+	onShutdown func()
+}
+
+// SetShutdownCallback registers a hook invoked by POST /api/shutdown so the daemon can
+// cleanly tear down its OS system tray icon and exit via main() instead of abruptly calling os.Exit.
+func (s *Server) SetShutdownCallback(fn func()) {
+	s.onShutdown = fn
 }
 
 // NewServer constructs an IPC server bound to the given Engine and initializes the ~/.config/velocetorrent/token guard.
@@ -819,6 +826,10 @@ func (s *Server) handleShutdown(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, http.StatusOK, map[string]any{"status": "shutting_down"})
 	go func() {
 		time.Sleep(120 * time.Millisecond)
+		if s.onShutdown != nil {
+			s.onShutdown()
+			return
+		}
 		_ = s.eng.Close()
 		_ = s.Close()
 		os.Exit(0)
